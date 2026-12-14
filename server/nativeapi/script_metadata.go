@@ -23,35 +23,35 @@ func extractMetadataFromCode(script string) scriptMetadata {
 		comment := blockCommentMatch[1]
 
 		// @name - from first @ to line end or next @ marker.
-		if nameMatch := regexp.MustCompile(`@name\s+([^\n@]+)`).FindStringSubmatch(comment); len(nameMatch) > 1 {
+		if nameMatch := regexp.MustCompile(`@name[ \t]+([^\r\n@]+)`).FindStringSubmatch(comment); len(nameMatch) > 1 {
 			if val := strings.TrimSpace(nameMatch[1]); val != "" {
 				meta.Name = val
 			}
 		}
 
 		// @version
-		if versionMatch := regexp.MustCompile(`@version\s+([^\n@]+)`).FindStringSubmatch(comment); len(versionMatch) > 1 {
+		if versionMatch := regexp.MustCompile(`@version[ \t]+([^\r\n@]+)`).FindStringSubmatch(comment); len(versionMatch) > 1 {
 			if val := strings.TrimSpace(versionMatch[1]); val != "" {
 				meta.Version = val
 			}
 		}
 
 		// @author
-		if authorMatch := regexp.MustCompile(`@author\s+([^\n@]+)`).FindStringSubmatch(comment); len(authorMatch) > 1 {
+		if authorMatch := regexp.MustCompile(`@author[ \t]+([^\r\n@]+)`).FindStringSubmatch(comment); len(authorMatch) > 1 {
 			if val := strings.TrimSpace(authorMatch[1]); val != "" {
 				meta.Author = val
 			}
 		}
 
 		// @description
-		if descMatch := regexp.MustCompile(`@description\s+([^\n@]+)`).FindStringSubmatch(comment); len(descMatch) > 1 {
+		if descMatch := regexp.MustCompile(`@description[ \t]+([^\r\n@]+)`).FindStringSubmatch(comment); len(descMatch) > 1 {
 			if val := strings.TrimSpace(descMatch[1]); val != "" {
 				meta.Description = val
 			}
 		}
 
 		// @homepage or @repository
-		if homeMatch := regexp.MustCompile(`@(?:homepage|repository)\s+([^\n@]+)`).FindStringSubmatch(comment); len(homeMatch) > 1 {
+		if homeMatch := regexp.MustCompile(`@(?:homepage|repository)[ \t]+([^\r\n@]+)`).FindStringSubmatch(comment); len(homeMatch) > 1 {
 			if val := strings.TrimSpace(homeMatch[1]); val != "" {
 				meta.Homepage = val
 			}
@@ -104,15 +104,18 @@ func extractMetadataFromCode(script string) scriptMetadata {
 // getScriptDisplayName 生成脚本的显示名称
 // 如果脚本中没有元数据，则使用 fallback（但这不是 "提取" 的元数据）
 func getScriptDisplayName(meta scriptMetadata, fallbackFromFilename string) string {
-	if meta.Name != "" {
-		return meta.Name
+	if name := strings.TrimSpace(meta.Name); strings.Trim(name, "* \t") != "" {
+		return name
 	}
 
 	// 如果脚本中没有名字，使用文件名作为显示名称
 	// 但这只是用于显示和生成 ID，不是 "元数据"
 	if fallbackFromFilename != "" {
 		// 移除 .js 扩展名
-		name := strings.TrimSuffix(fallbackFromFilename, ".js")
+		name := fallbackFromFilename
+		if strings.HasSuffix(strings.ToLower(name), ".js") {
+			name = name[:len(name)-3]
+		}
 		// 只移除非常不安全的字符
 		name = regexp.MustCompile(`[\\/:*?"<>|]+`).ReplaceAllString(name, "_")
 		name = strings.TrimSpace(name)

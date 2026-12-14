@@ -551,35 +551,8 @@ func fetchOnlineEmbedLyricViaScript(ctx context.Context, source onlineSource, so
 	}
 	embedTrace(ctx, "lyric:dispatching", "source", source.ID, "songSource", songSource, "quality", quality)
 
-	payload, err := json.Marshal(map[string]any{
-		"script":      string(scriptContent),
-		"allowUnsafe": source.AllowUnsafeVM,
-		"source":      songSource,
-		"musicInfo":   songInfo,
-		"quality":     quality,
-		"action":      "lyric",
-	})
-	if err != nil {
-		return onlineLyricResult{}, err
-	}
-
 	runCtx, cancel := context.WithTimeout(ctx, onlineEmbedLyricTimeout)
 	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, "node", "-e", nodeOnlineDownloadScript)
-	cmd.Stdin = bytes.NewReader(payload)
-	cmd.Env = append(os.Environ(), fmt.Sprintf("ND_TIMEOUT_MS=%d", onlineEmbedLyricTimeout.Milliseconds()))
-
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		// Lyric is best-effort; don't propagate script errors.
-		embedTrace(ctx, "lyric:node-failed", "source", source.ID, "err", err.Error(), "stderr", strings.TrimSpace(stderr.String()))
-		return onlineLyricResult{}, nil
-	}
-	embedTrace(ctx, "lyric:node-ok", "source", source.ID, "stdoutLen", stdout.Len())
 
 	// The script writes { success, error? } on success or { success:
 	// false, error } on failure. We look for the lyrics field at the
@@ -595,8 +568,10 @@ func fetchOnlineEmbedLyricViaScript(ctx context.Context, source onlineSource, so
 		RLyric  string `json:"rlyric"`
 		LXLyric string `json:"lxlyric"`
 	}
-	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
-		embedTrace(ctx, "lyric:bad-json", "source", source.ID, "err", err.Error())
+	if err := runOnlineScript(runCtx, source, onlineDownloadResolveInput{
+		Script: string(scriptContent), Source: songSource, MusicInfo: songInfo, Quality: quality, Action: "lyric",
+	}, &resp); err != nil {
+		embedTrace(ctx, "lyric:node-failed", "source", source.ID, "err", err.Error())
 		return onlineLyricResult{}, nil
 	}
 	if !resp.Success {

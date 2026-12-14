@@ -2,6 +2,7 @@ package nativeapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -273,7 +274,7 @@ func (api *Router) listOnlineSources(w http.ResponseWriter, r *http.Request) {
 
 	sources = normalizeOnlineSourcesOrder(sources)
 
-	writeJSON(w, sources)
+	writeJSON(w, publicOnlineSources(sources))
 }
 
 func (api *Router) getOnlineSourceSettings(w http.ResponseWriter, r *http.Request) {
@@ -388,7 +389,7 @@ func (api *Router) uploadOnlineSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	source, err := createOnlineSource(req.Filename, req.Content, "", req.AllowUnsafeVM)
+	source, err := createOnlineSource(r.Context(), req.Filename, req.Content, "", req.AllowUnsafeVM)
 	if err != nil {
 		var validationErr *onlineSourceValidationError
 		if errors.As(err, &validationErr) {
@@ -405,61 +406,24 @@ func (api *Router) uploadOnlineSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, source)
+	writeJSON(w, publicOnlineSource(source))
 }
 
-func (api *Router) importOnlineSource(w http.ResponseWriter, r *http.Request) {
-	var req onlineSourceImportRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
-		return
+func onlineSourceRequestID(r *http.Request) (string, error) {
+	id := chi.URLParam(r, "id")
+	// Chi matches RawPath when present; otherwise its parameter is already decoded.
+	if r.URL.RawPath != "" {
+		return url.PathUnescape(id)
 	}
-	if strings.TrimSpace(req.URL) == "" {
-		http.Error(w, "URL is required", http.StatusBadRequest)
-		return
-	}
-
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Get(req.URL) //nolint:gosec
-	if err != nil {
-		http.Error(w, "Could not download script", http.StatusBadRequest)
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		http.Error(w, fmt.Sprintf("Download failed: status %d", resp.StatusCode), http.StatusBadRequest)
-		return
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		http.Error(w, "Could not read downloaded script", http.StatusBadRequest)
-		return
-	}
-
-	source, err := createOnlineSource(req.Filename, string(body), req.URL, req.AllowUnsafeVM)
-	if err != nil {
-		var validationErr *onlineSourceValidationError
-		if errors.As(err, &validationErr) {
-			writeJSON(w, map[string]any{
-				"success":       false,
-				"requireUnsafe": validationErr.requireUnsafe,
-				"disabledVM":    validationErr.disabledVM,
-				"message":       validationErr.message,
-			})
-			return
-		}
-		log.Error(r.Context(), "Could not import online source", err)
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	writeJSON(w, source)
+	return id, nil
 }
 
 func (api *Router) toggleOnlineSource(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	id, err := onlineSourceRequestID(r)
+	if err != nil {
+		http.Error(w, "Invalid source ID", http.StatusBadRequest)
+		return
+	}
 
 	var req onlineSourceToggleRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
@@ -501,7 +465,15 @@ func (api *Router) toggleOnlineSource(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Could not save online sources", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, sources[i])
+		for _, source := range sources {
+			if source.ID == id {
+				if !source.Enabled {
+					discardOnlineScriptWorker(id)
+				}
+				writeJSON(w, publicOnlineSource(source))
+				break
+			}
+		}
 		return
 	}
 
@@ -509,7 +481,11 @@ func (api *Router) toggleOnlineSource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *Router) deleteOnlineSource(w http.ResponseWriter, r *http.Request) {
-	id := chi.URLParam(r, "id")
+	id, err := onlineSourceRequestID(r)
+	if err != nil {
+		http.Error(w, "Invalid source ID", http.StatusBadRequest)
+		return
+	}
 
 	onlineSourceMu.Lock()
 	defer onlineSourceMu.Unlock()
@@ -539,6 +515,7 @@ func (api *Router) deleteOnlineSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	discardOnlineScriptWorker(id)
 	_ = os.Remove(filepath.Join(onlineScriptsDir(), id))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -597,20 +574,12 @@ func (api *Router) reorderOnlineSources(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, map[string]bool{"success": true})
 }
 
-func createOnlineSource(filename, content, sourceURL string, allowUnsafeVM bool) (onlineSource, error) {
-	onlineSourceMu.Lock()
-	defer onlineSourceMu.Unlock()
-
+func createOnlineSource(ctx context.Context, filename, content, sourceURL string, allowUnsafeVM bool) (onlineSource, error) {
 	if err := validateOnlineSourceScript(filename, content); err != nil {
 		return onlineSource{}, err
 	}
 
-	sources, err := loadOnlineSources()
-	if err != nil {
-		return onlineSource{}, err
-	}
-
-	meta, execution := ValidateScriptWithMetadataOptions(content, allowUnsafeVM)
+	meta, execution := validateScriptWithMetadataContext(ctx, content, allowUnsafeVM)
 	if execution.RequireUnsafe {
 		return onlineSource{}, &onlineSourceValidationError{
 			message:       "This script requires native VM mode and may introduce security risks. Continue?",
@@ -625,6 +594,16 @@ func createOnlineSource(filename, content, sourceURL string, allowUnsafeVM bool)
 		return onlineSource{}, fmt.Errorf("script validation failed: no supported sources registered")
 	}
 
+	onlineSourceMu.Lock()
+	defer onlineSourceMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return onlineSource{}, err
+	}
+	sources, err := loadOnlineSources()
+	if err != nil {
+		return onlineSource{}, err
+	}
+
 	// Generate display name (use script metadata if available, otherwise filename)
 	displayName := getScriptDisplayName(meta, filename)
 
@@ -633,13 +612,8 @@ func createOnlineSource(filename, content, sourceURL string, allowUnsafeVM bool)
 		return onlineSource{}, fmt.Errorf("could not determine source id")
 	}
 
-	// Set default values for missing metadata
-	if meta.Name == "" {
-		meta.Name = displayName
-	}
-	if meta.Version == "" {
-		meta.Version = "1.0.0"
-	}
+	// Missing metadata does not prevent an executable source from being imported.
+	meta.Name = displayName
 	if meta.Author == "" {
 		meta.Author = "unknown"
 	}

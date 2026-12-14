@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/request"
@@ -275,6 +276,60 @@ func TestSourceLabel(t *testing.T) {
 		if got := sourceLabel(in); got != want {
 			t.Errorf("sourceLabel(%q)=%q want %q", in, got, want)
 		}
+	}
+}
+
+func TestOnlineSourceActionsWithEncodedIDs(t *testing.T) {
+	oldDataFolder := conf.Server.DataFolder
+	conf.Server.DataFolder = conf.NewDir(t.TempDir())
+	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+
+	router := chi.NewRouter()
+	(&Router{}).addOnlineSourceRoute(router)
+	for _, id := range []string{
+		"星澜聚合音源 (StellarWave).js",
+		"普通音源.js",
+		"100%25.js",
+		"普通音源 (100%25).js",
+		"ordinary.js",
+	} {
+		t.Run(id, func(t *testing.T) {
+			other := onlineSource{ID: "other.js"}
+			if err := saveOnlineSources([]onlineSource{other, {ID: id}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(onlineScriptsDir(), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(onlineScriptsDir(), id), []byte("script"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// encodeURIComponent leaves parentheses unescaped.
+			path := "/online/source/" + strings.NewReplacer("%28", "(", "%29", ")").Replace(url.PathEscape(id))
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path+"/toggle", strings.NewReader(`{"enabled":true}`)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("toggle: got %d: %s", rec.Code, rec.Body.String())
+			}
+			sources, err := loadOnlineSources()
+			if err != nil || len(sources) != 2 || sources[0].ID != id || !sources[0].Enabled {
+				t.Fatalf("enabled sources: %+v, error: %v", sources, err)
+			}
+
+			rec = httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, path, nil))
+			if rec.Code != http.StatusNoContent {
+				t.Fatalf("delete: got %d: %s", rec.Code, rec.Body.String())
+			}
+			sources, err = loadOnlineSources()
+			if err != nil || len(sources) != 1 || sources[0].ID != other.ID {
+				t.Fatalf("remaining sources: %+v, error: %v", sources, err)
+			}
+			if _, err := os.Stat(filepath.Join(onlineScriptsDir(), id)); !os.IsNotExist(err) {
+				t.Fatalf("script still exists or stat failed: %v", err)
+			}
+		})
 	}
 }
 
@@ -4035,7 +4090,7 @@ lx.on('request', function (data) {
 });
 `
 
-	source, err := createOnlineSource("runtime.js", script, "", false)
+	source, err := createOnlineSource(context.Background(), "runtime.js", script, "", false)
 	if err != nil {
 		t.Fatalf("createOnlineSource returned error: %v", err)
 	}

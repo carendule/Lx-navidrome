@@ -802,7 +802,7 @@ const OnlineSearch = () => {
       }
 
       let statusData = null
-      const maxPoll = 60 * 8
+      const maxPoll = (13 * 60 * 1000) / 800
       for (let i = 0; i < maxPoll; i += 1) {
         const progressResponse = await fetch(
           baseUrl(

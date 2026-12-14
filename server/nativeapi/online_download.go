@@ -62,11 +62,13 @@ type onlineBrowserDownloadProgressResponse struct {
 }
 
 type onlineDownloadResolveInput struct {
-	Script      string         `json:"script"`
-	AllowUnsafe bool           `json:"allowUnsafe"`
-	Source      string         `json:"source"`
-	MusicInfo   map[string]any `json:"musicInfo"`
-	Quality     string         `json:"quality"`
+	Script      string            `json:"script,omitempty"`
+	AllowUnsafe bool              `json:"allowUnsafe,omitempty"`
+	ScriptInfo  *onlineScriptInfo `json:"scriptInfo,omitempty"`
+	Action      string            `json:"action,omitempty"`
+	Source      string            `json:"source"`
+	MusicInfo   map[string]any    `json:"musicInfo"`
+	Quality     string            `json:"quality"`
 }
 
 type onlineDownloadResolveResult struct {
@@ -125,8 +127,16 @@ type onlineDownloadTask struct {
 	// code paths can build the file name consistently even if the
 	// global settings change mid-download.
 	NameTemplate []string
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	// AttemptStartedAt marks when the current candidate entered the
+	// download phase. The stall detector measures from here so time
+	// spent resolving earlier candidates does not count against it.
+	AttemptStartedAt time.Time
+	// AttemptCancel cancels only the current candidate's download, so a
+	// stalled link falls back to the next candidate instead of failing
+	// the whole task.
+	AttemptCancel context.CancelFunc
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 }
 
 type onlineServerDownloadTaskView struct {
@@ -161,8 +171,10 @@ var onlineDownloadTasks = struct {
 const onlineDownloadTaskTTL = 30 * time.Minute
 
 // onlineDownloadTaskStallTimeout is the maximum wall-clock time a
-// server download task may stay in the "downloading" state with zero
-// bytes received before the stall detector fails it. The check fires
+// candidate download attempt may stay in the "downloading" state with
+// zero bytes received before the stall detector aborts it. Resolving is
+// not covered: each script attempt is already bounded by
+// onlineDownloadScriptTimeout. The check fires
 // ONLY for tasks that have not yet produced any progress (Received == 0)
 // — once a task has read at least one byte, the deadline no longer
 // applies, because slow upstream servers or large files can take much
@@ -234,12 +246,10 @@ const https = require('https');
 const http = require('http');
 const crypto = require('crypto');
 const zlib = require('zlib');
+const readline = require('readline');
+` + nodeOnlineScriptAPI + `
 
-let raw = '';
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', chunk => { raw += chunk; });
-process.stdin.on('end', async () => {
-  const payload = JSON.parse(raw || '{}');
+function createRuntime(payload) {
   const allowUnsafe = !!payload.allowUnsafe;
   const timeoutMs = Number(process.env.ND_TIMEOUT_MS || '12000');
 
@@ -276,16 +286,45 @@ process.stdin.on('end', async () => {
     }
   };
 
+  const normalizeAesParameters = (mode, key, iv) => {
+    const normalizedMode = decontextify(mode);
+    if (typeof normalizedMode !== 'string' || !normalizedMode.trim()) {
+      throw new TypeError('AES mode must be a non-empty string');
+    }
+    const dKey = Buffer.from(decontextify(key));
+    if (![16, 24, 32].includes(dKey.length)) {
+      throw new Error('AES key must contain 16, 24, or 32 bytes');
+    }
+
+    const cipherMode = normalizedMode.trim().toLowerCase();
+    const algorithm = cipherMode.startsWith('aes-')
+      ? cipherMode
+      : 'aes-' + (dKey.length * 8) + '-' + cipherMode;
+    const match = /^aes-(128|192|256)-([a-z0-9]+(?:-[a-z0-9]+)*)$/.exec(algorithm);
+    if (!match) {
+      throw new Error('Invalid AES algorithm name');
+    }
+    if (Number(match[1]) !== dKey.length * 8) {
+      throw new Error('AES algorithm key size does not match key byte length');
+    }
+
+    const rawIv = decontextify(iv);
+    let dIv = rawIv == null ? null : Buffer.from(rawIv);
+    if (match[2] === 'ecb') {
+      if (dIv !== null && dIv.length !== 0) {
+        throw new Error('AES ECB does not accept an IV');
+      }
+      dIv = null;
+    }
+    return { algorithm, key: dKey, iv: dIv };
+  };
+
   const createLxRequest = () => {
     return (targetUrl, options, callback) => {
       const safeOptions = decontextify(options || {});
       const method = String((safeOptions.method || 'GET')).toUpperCase();
       const headers = Object.assign({}, safeOptions.headers || {});
       const requestTimeout = Math.min(Number(safeOptions.timeout || timeoutMs) || timeoutMs, timeoutMs);
-      
-      if (!headers['User-Agent']) {
-        headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-      }
       
       let body = safeOptions.body;
       if (!body && safeOptions.form) {
@@ -301,6 +340,8 @@ process.stdin.on('end', async () => {
       }
       if (body) headers['Content-Length'] = Buffer.byteLength(body);
 
+      let activeRequest;
+      let aborted = false;
       const run = (requestUrl, redirects) => {
         let parsed;
         try {
@@ -310,12 +351,13 @@ process.stdin.on('end', async () => {
           return;
         }
         
-        if (!headers['Referer']) {
-          headers['Referer'] = parsed.protocol + '//' + parsed.host;
+        if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+          callback(new Error('Unsupported request protocol'), null, null);
+          return;
         }
         
         const lib = parsed.protocol === 'https:' ? https : http;
-        const req = lib.request({
+        const req = activeRequest = lib.request({
           hostname: parsed.hostname,
           port: parsed.port ? Number(parsed.port) : (parsed.protocol === 'https:' ? 443 : 80),
           path: parsed.pathname + parsed.search,
@@ -327,6 +369,7 @@ process.stdin.on('end', async () => {
         }, (res) => {
           if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects > 0) {
             const nextUrl = new URL(res.headers.location, requestUrl).toString();
+            res.resume();
             run(nextUrl, redirects - 1);
             return;
           }
@@ -346,54 +389,49 @@ process.stdin.on('end', async () => {
 							}
 						} catch (_) {}
 
-						const contentType = String(res.headers['content-type'] || '').toLowerCase();
-						let parsedBody = buffer;
-						const isTextLike =
-							contentType.includes('application/json') ||
-							contentType.includes('text/') ||
-							contentType.includes('javascript') ||
-							contentType.includes('xml') ||
-							contentType.includes('application/x-www-form-urlencoded');
-
-						if (isTextLike) {
-							const text = buffer.toString('utf8');
-							parsedBody = text;
-							try { parsedBody = JSON.parse(text); } catch (_) {}
-						}
+            const text = buffer.toString('utf8');
+            let parsedBody = text;
+            try { parsedBody = JSON.parse(text); } catch (_) {}
 
             const safeResp = {
               statusCode: res.statusCode,
               statusMessage: res.statusMessage,
               headers: res.headers,
+              bytes: buffer.length,
+              raw: buffer,
               body: decontextify(parsedBody),
             };
-            callback(null, safeResp, safeResp.body);
+            if (!aborted) callback(null, safeResp, safeResp.body);
           });
         });
         req.setTimeout(requestTimeout, () => req.destroy(new Error('request timeout')));
-        req.on('error', err => callback(err, null, null));
+        req.on('error', err => { if (!aborted) callback(err, null, null); });
         if (body) req.write(body);
         req.end();
       };
 
       run(targetUrl, 3);
-      return () => {};
+      return () => {
+        aborted = true;
+        activeRequest?.destroy();
+      };
     };
   };
 
   let requestHandler = null;
   let initResolve;
-  let initReject;
+  let initReported = false;
+  let updateReported = false;
+  let updatePending = false;
   let registeredSources = {};
-  const initPromise = new Promise((resolve, reject) => {
+  const initPromise = new Promise(resolve => {
     initResolve = resolve;
-    initReject = reject;
   });
 
   const lxObject = {
     version: '2.0.0',
     env: 'desktop',
-    platform: 'web',
+    currentScriptInfo: { ...payload.scriptInfo, rawScript: payload.script },
     EVENT_NAMES: { request: 'request', inited: 'inited', updateAlert: 'updateAlert' },
     utils: {
       buffer: {
@@ -403,42 +441,43 @@ process.stdin.on('end', async () => {
       crypto: {
         md5: (str) => crypto.createHash('md5').update(String(str || '')).digest('hex'),
 				aesEncrypt: (buffer, mode, key, iv) => {
-					const dKey = decontextify(key);
-					const dIv = decontextify(iv);
+					const params = normalizeAesParameters(mode, key, iv);
 					const dBuffer = decontextify(buffer);
-					const algorithm = 'aes-' + (dKey.length * 8) + '-' + mode;
-					const cipher = crypto.createCipheriv(algorithm, dKey, dIv);
+					const cipher = crypto.createCipheriv(params.algorithm, params.key, params.iv);
 					return Buffer.concat([cipher.update(dBuffer), cipher.final()]);
 				},
 				aesDecrypt: (buffer, mode, key, iv) => {
-					const dKey = decontextify(key);
-					const dIv = decontextify(iv);
+					const params = normalizeAesParameters(mode, key, iv);
 					const dBuffer = decontextify(buffer);
-					const algorithm = 'aes-' + (dKey.length * 8) + '-' + mode;
-					const decipher = crypto.createDecipheriv(algorithm, dKey, dIv);
+					const decipher = crypto.createDecipheriv(params.algorithm, params.key, params.iv);
 					return Buffer.concat([decipher.update(dBuffer), decipher.final()]);
 				},
-				rsaEncrypt: (buffer, key) => crypto.publicEncrypt(decontextify(key), decontextify(buffer)),
+				rsaEncrypt: (buffer, key) => lxRSAEncrypt(decontextify(buffer), decontextify(key)),
         randomBytes: (size) => crypto.randomBytes(size),
       },
-      zlib: {
-        inflate: (buffer) => zlib.inflateSync(Buffer.from(buffer)),
-        deflate: (buffer) => zlib.deflateSync(Buffer.from(buffer)),
-      },
+      zlib: lxZlib,
     },
     request: createLxRequest(),
-    send: (eventName, data) => {
+    send: async (eventName, data) => {
       const safeData = decontextify(data);
       if (eventName === 'inited') {
+        if (initReported) throw new Error('Script is inited');
+        initReported = true;
         registeredSources = safeData && safeData.sources ? safeData.sources : {};
         initResolve();
       } else if (eventName === 'updateAlert') {
-		initReject(new Error('A new version was detected and requires an update'));
+        if (updateReported) throw new Error('The update alert can only be called once');
+        updateReported = true;
+        updatePending = true;
+      } else {
+        throw new Error('Unsupported send event');
       }
     },
-    on: (eventName, handler) => {
+    on: async (eventName, handler) => {
       if (eventName === 'request' && typeof handler === 'function') {
         requestHandler = handler;
+      } else {
+        throw new Error('Unsupported event or invalid request handler');
       }
     },
   };
@@ -449,7 +488,7 @@ process.stdin.on('end', async () => {
     // scripts that call console.groupEnd / table / count don't crash)
     // AND is locked via Object.defineProperty below to prevent
     // obfuscated scripts from overwriting it with a bare object.
-    console: allowUnsafe ? console : new Proxy({}, {
+    console: new Proxy({}, {
       get: function(_target, prop) {
         if (typeof prop === 'string' && /^[a-zA-Z_$][\w$]*$/.test(prop)) {
           return function() {};
@@ -492,6 +531,28 @@ process.stdin.on('end', async () => {
     enumerable: true,
   });
 
+  const initialize = async () => {
+    vm.runInContext(payload.script, vm.createContext(sandbox), {
+      filename: 'online_download_source.js',
+      timeout: timeoutMs,
+    });
+    let timer;
+    try {
+      await Promise.race([
+        initPromise,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Initialization timeout: ensure the script calls lx.send("inited", ...)')), timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (typeof requestHandler !== 'function') {
+      throw new Error('The current script did not register a request handler');
+    }
+  };
+
+  const handle = async payload => {
 	// The script expects an object argument: { action, source, info }.
 	// Both actions share the same request handler: musicUrl resolves the
 	// download URL, lyric resolves lyric text.
@@ -519,16 +580,6 @@ process.stdin.on('end', async () => {
   let inputData = { action: requestedAction, source: payload.source, info: info };
 
   try {
-    vm.runInContext(payload.script, vm.createContext(sandbox), {
-      filename: 'online_download_source.js',
-      timeout: timeoutMs,
-    });
-
-    await Promise.race([
-      initPromise,
-	new Promise((_, reject) => setTimeout(() => reject(new Error('Initialization timeout: ensure the script calls lx.send("inited", ...)')), 3000)),
-    ]);
-
     if (!registeredSources || !registeredSources[payload.source]) {
 	throw new Error('The current script does not declare support for this source');
     }
@@ -561,14 +612,13 @@ process.stdin.on('end', async () => {
 				rlyricText = String(dResult.rlyric ?? dResult.rLyric ?? '');
 				lxlyricText = String(dResult.lxlyric ?? dResult.lxLyric ?? dResult.yrc ?? '');
 			}
-			process.stdout.write(JSON.stringify({
+			return {
 				success: true,
 				lyric: String(lyricText),
 				tlyric: String(tlyricText),
 				rlyric: String(rlyricText),
 				lxlyric: String(lxlyricText),
-			}));
-			return;
+			};
 		}
 
 		let finalUrl = '';
@@ -601,7 +651,6 @@ process.stdin.on('end', async () => {
     }
 
     if (!finalUrl || typeof finalUrl !== 'string') {
-      console.error('[OnlineDownload] Invalid result:', JSON.stringify(dResult));
 	throw new Error('Script did not return a valid download URL');
     }
 
@@ -625,7 +674,7 @@ process.stdin.on('end', async () => {
 			}
 		}
 
-		process.stdout.write(JSON.stringify({ success: true, url: finalUrl, headers: normalizedHeaders }));
+		return { success: true, url: finalUrl, headers: normalizedHeaders };
   } catch (error) {
     // For lyric action, scripts that don't implement a lyric handler
     // throw here. We surface that as success=false with a
@@ -633,12 +682,39 @@ process.stdin.on('end', async () => {
     // silently instead of logging a warning for every song.
     if (requestedAction === 'lyric') {
       const msg = (error && error.message) ? String(error.message) : String(error);
-      process.stdout.write(JSON.stringify({ success: false, error: 'lyric_unsupported: ' + msg }));
+      return { success: false, error: 'lyric_unsupported: ' + msg };
     } else {
-      process.stdout.write(JSON.stringify({ success: false, error: error && error.message ? error.message : String(error) }));
+      return { success: false, error: error && error.message ? error.message : String(error) };
     }
   }
-});
+  };
+  return { initialize, handle, takeUpdate: () => { const pending = updatePending; updatePending = false; return pending; } };
+}
+
+async function serve() {
+  const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  let runtime;
+  for await (const line of lines) {
+    let result;
+    let ready = false;
+    try {
+      const payload = JSON.parse(line);
+      if (!runtime) {
+        runtime = createRuntime(payload);
+        await runtime.initialize();
+      }
+      ready = true;
+      result = await runtime.handle(payload);
+    } catch (error) {
+      result = { success: false, error: error?.message || String(error) };
+    }
+    await new Promise(resolve => process.stdout.write(
+      JSON.stringify({ ready, update: runtime?.takeUpdate(), result }) + '\n', resolve));
+    if (!ready) break;
+  }
+  process.exit(0);
+}
+void serve();
 `
 
 func (api *Router) addOnlineDownloadRoutes(r chi.Router) {
@@ -1177,6 +1253,8 @@ func runOnlineServerDownloadTask(taskID string) {
 			t.TempPath = tempPath
 			t.ResolvedURL = resolvedURL
 			t.Headers = headers
+			t.AttemptStartedAt = time.Now()
+			t.AttemptCancel = attemptCancel
 		})
 
 		// downloadOnlineServerTaskToPath streams the body into
@@ -1184,7 +1262,14 @@ func runOnlineServerDownloadTask(taskID string) {
 		// resume. It returns once the file is fully written and
 		// renamed to task.FilePath.
 		result, fetchErr := downloadOnlineServerTaskToPath(attemptCtx, taskID)
+		attemptErr := attemptCtx.Err()
 		attemptCancel()
+		updateOnlineDownloadTask(taskID, func(t *onlineDownloadTask) {
+			t.AttemptCancel = nil
+		})
+		if attemptErr != nil && ctx.Err() == nil {
+			fetchErr = fmt.Errorf("download stalled: no bytes received within %s", onlineDownloadTaskStallTimeout)
+		}
 		if fetchErr == nil {
 			finalPath, embedErr := embedOnlineServerDownloadMetadata(attemptCtx, task, candidate, quality, result.FilePath)
 			if embedErr != nil {
@@ -1789,10 +1874,10 @@ func clearFailedOnlineServerDownloadTasks() {
 // startStallDetector launches a single background goroutine that
 // periodically scans for download tasks that have been "downloading"
 // with zero bytes received for longer than onlineDownloadTaskStallTimeout.
-// Such tasks are treated as dead-link failures and moved to status
-// "failed" — their in-flight ctx is canceled and their .part file is
-// deleted. The check is gated on Received == 0, so a slow but
-// progressing download is never killed.
+// It cancels the current source attempt so the task can try the next
+// source. Legacy tasks without an attempt context are failed directly.
+// The check is gated on Received == 0, so a progressing download is
+// never killed.
 func startStallDetector() {
 	startStallDetectorOnce.Do(func() {
 		go func() {
@@ -1811,15 +1896,13 @@ func startStallDetector() {
 func detectAndFailStalledTasks() {
 	now := time.Now()
 
-	// Snapshot the candidate IDs under the read lock, then operate on
-	// them under write locks (one per task). This keeps the read lock
-	// window short and avoids holding any lock across the ctx.Cancel /
-	// os.Remove calls below.
+	// Snapshot candidates under the read lock so no lock is held across
+	// ctx.Cancel / os.Remove.
 	type candidate struct {
-		id         string
-		createdAt  time.Time
-		cancelFunc context.CancelFunc
-		tempPath   string
+		id            string
+		cancelFunc    context.CancelFunc
+		attemptCancel context.CancelFunc
+		tempPath      string
 	}
 
 	onlineDownloadTasks.RLock()
@@ -1831,25 +1914,35 @@ func detectAndFailStalledTasks() {
 		if task.Mode != "server" && task.Mode != "browser" && task.Mode != "" {
 			continue
 		}
-		if task.Status != "downloading" && task.Status != "resolving" {
+		if task.Status != "downloading" {
 			continue
 		}
 		if task.Received > 0 {
 			continue
 		}
-		if now.Sub(task.CreatedAt) <= onlineDownloadTaskStallTimeout {
+		startedAt := task.AttemptStartedAt
+		if startedAt.IsZero() {
+			startedAt = task.CreatedAt
+		}
+		if now.Sub(startedAt) <= onlineDownloadTaskStallTimeout {
 			continue
 		}
-		candidates = append(candidates, candidate{
-			id:         id,
-			createdAt:  task.CreatedAt,
-			cancelFunc: task.CancelFunc,
-			tempPath:   task.TempPath,
-		})
+		c := candidate{
+			id:            id,
+			cancelFunc:    task.CancelFunc,
+			attemptCancel: task.AttemptCancel,
+			tempPath:      task.TempPath,
+		}
+		candidates = append(candidates, c)
 	}
 	onlineDownloadTasks.RUnlock()
 
 	for _, c := range candidates {
+		if c.attemptCancel != nil {
+			// The candidate loop records the stall and tries the next source.
+			c.attemptCancel()
+			continue
+		}
 		if c.cancelFunc != nil {
 			c.cancelFunc()
 		}
@@ -1922,24 +2015,23 @@ func resolveOnlineDownloadURLWithProgress(
 	quality string,
 ) (string, map[string]string, string, error) {
 	if _, err := exec.LookPath("node"); err != nil {
-		return "", nil, "", fmt.Errorf("node not available")
+		return "", nil, source.Name, fmt.Errorf("node not available")
 	}
 
 	scriptPath := filepath.Join(onlineScriptsDir(), source.ID)
 	scriptContent, err := os.ReadFile(scriptPath)
 	if err != nil {
-		return "", nil, "", fmt.Errorf("failed to read script: %w", err)
+		return "", nil, source.Name, fmt.Errorf("failed to read script: %w", err)
 	}
 
 	var lastErr error
 	for attempt := 1; attempt <= onlineDownloadScriptRetries; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, onlineDownloadScriptTimeout)
-		url, headers, resolveErr := executeOnlineDownloadScript(attemptCtx, onlineDownloadResolveInput{
-			Script:      string(scriptContent),
-			AllowUnsafe: source.AllowUnsafeVM,
-			Source:      songSource,
-			MusicInfo:   songInfo,
-			Quality:     quality,
+		url, headers, resolveErr := executeOnlineDownloadScript(attemptCtx, source, onlineDownloadResolveInput{
+			Script:    string(scriptContent),
+			Source:    songSource,
+			MusicInfo: songInfo,
+			Quality:   quality,
 		})
 		cancel()
 		if resolveErr == nil {
@@ -1957,36 +2049,12 @@ func resolveOnlineDownloadURLWithProgress(
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no attempts made")
 	}
-	return "", nil, "", lastErr
+	return "", nil, source.Name, lastErr
 }
-func executeOnlineDownloadScript(ctx context.Context, input onlineDownloadResolveInput) (string, map[string]string, error) {
-	payload, err := json.Marshal(input)
-	if err != nil {
-		return "", nil, err
-	}
-
-	cmd := exec.CommandContext(ctx, "node", "-e", nodeOnlineDownloadScript)
-	cmd.Stdin = bytes.NewReader(payload)
-	cmd.Env = append(os.Environ(), fmt.Sprintf("ND_TIMEOUT_MS=%d", onlineDownloadScriptTimeout.Milliseconds()))
-
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		if stderr.Len() > 0 {
-			return "", nil, fmt.Errorf("%s", strings.TrimSpace(stderr.String()))
-		}
-		if ctx.Err() != nil {
-			return "", nil, ctx.Err()
-		}
-		return "", nil, err
-	}
-
+func executeOnlineDownloadScript(ctx context.Context, source onlineSource, input onlineDownloadResolveInput) (string, map[string]string, error) {
 	var result onlineDownloadResolveResult
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
-		return "", nil, fmt.Errorf("invalid node response: %w", err)
+	if err := runOnlineScript(ctx, source, input, &result); err != nil {
+		return "", nil, err
 	}
 	if !result.Success {
 		msg := strings.TrimSpace(result.Error)
@@ -2507,6 +2575,7 @@ func runOnlineDownloadTask(taskID string, songSource string, normalized map[stri
 		} else {
 			fileName = onlineDownloadFileName(normalized, quality, nil, resolvedURL)
 		}
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		updateOnlineDownloadTask(taskID, func(task *onlineDownloadTask) {
 			task.Status = "downloading"
 			task.Progress = 0
@@ -2514,10 +2583,11 @@ func runOnlineDownloadTask(taskID string, songSource string, normalized map[stri
 			task.Total = 0
 			// Lock in the candidate we are about to stream from.
 			task.SourceName = sourceName
+			task.AttemptStartedAt = time.Now()
+			task.AttemptCancel = attemptCancel
 		})
 		broadcastDownloadTaskChange()
-
-		result, fetchErr := fetchOnlineDownloadToTempFile(ctx, resolvedURL, fileName, resolvedHeaders, func(received, total int64) {
+		result, fetchErr := fetchOnlineDownloadToTempFile(attemptCtx, resolvedURL, fileName, resolvedHeaders, func(received, total int64) {
 			updateOnlineDownloadTask(taskID, func(task *onlineDownloadTask) {
 				task.Status = "downloading"
 				task.Received = received
@@ -2536,6 +2606,14 @@ func runOnlineDownloadTask(taskID string, songSource string, normalized map[stri
 				}
 			})
 		})
+		attemptErr := attemptCtx.Err()
+		attemptCancel()
+		updateOnlineDownloadTask(taskID, func(task *onlineDownloadTask) {
+			task.AttemptCancel = nil
+		})
+		if attemptErr != nil && ctx.Err() == nil {
+			fetchErr = fmt.Errorf("download stalled: no bytes received within %s", onlineDownloadTaskStallTimeout)
+		}
 		if fetchErr == nil {
 			// Embed success is part of task success when embed mode
 			// is enabled. Any metadata/lyric embed failure marks the
@@ -2576,8 +2654,9 @@ func runOnlineDownloadTask(taskID string, songSource string, normalized map[stri
 			return
 		}
 
-		// Download failed for this candidate. If the user/stall detector
-		// canceled us, honor that and bail out.
+		// Download failed for this candidate. If the overall task was
+		// canceled, stop; a per-candidate stall instead falls through to
+		// the next source.
 		if ctx.Err() != nil {
 			setOnlineDownloadTaskFailed(taskID, ctx.Err())
 			return

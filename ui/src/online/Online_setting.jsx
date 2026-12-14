@@ -26,6 +26,7 @@ import {
   MdFolder,
   MdHelpOutline,
   MdLibraryMusic,
+  MdLink,
   MdSettings,
   MdTextFields,
   MdVpnKey,
@@ -475,6 +476,12 @@ const OnlineSetting = () => {
   const dragPlaceAfterRef = React.useRef(false)
   const dragModeRef = React.useRef('')
   const uploadInputRef = React.useRef(null)
+  const [uploadingSources, setUploadingSources] = React.useState(null)
+  const [urlImportOpen, setUrlImportOpen] = React.useState(false)
+  const [urlImportURL, setUrlImportURL] = React.useState('')
+  const [urlImportName, setUrlImportName] = React.useState('')
+  const [urlImporting, setUrlImporting] = React.useState(false)
+  const [urlImportError, setUrlImportError] = React.useState('')
 
   const loadSources = React.useCallback(() => {
     httpClient('/api/online/source')
@@ -513,9 +520,7 @@ const OnlineSetting = () => {
           : LYRICA_DEFAULT_BASE_URL,
       )
       setMcpToken(
-        typeof settingsJSON?.mcpToken === 'string'
-          ? settingsJSON.mcpToken
-          : '',
+        typeof settingsJSON?.mcpToken === 'string' ? settingsJSON.mcpToken : '',
       )
       setNameTemplate(template)
       setEmbedMode(mode)
@@ -623,24 +628,42 @@ const OnlineSetting = () => {
         method: 'POST',
         body: JSON.stringify({ enabled: !item.enabled }),
         headers: new Headers({ 'Content-Type': 'application/json' }),
-      }).then(() => {
-        loadSources()
-        notifyOnlineSourceStatusChanged()
       })
+        .then(() => {
+          loadSources()
+          notifyOnlineSourceStatusChanged()
+        })
+        .catch(() => {
+          notify(
+            translate('online.sourceToggleFailed', {
+              _: 'Failed to change source status',
+            }),
+            'warning',
+          )
+        })
     },
-    [loadSources, notifyOnlineSourceStatusChanged],
+    [loadSources, notify, notifyOnlineSourceStatusChanged, translate],
   )
 
   const handleDelete = React.useCallback(
     (item) => {
       httpClient(`/api/online/source/${encodeURIComponent(item.id)}`, {
         method: 'DELETE',
-      }).then(() => {
-        loadSources()
-        notifyOnlineSourceStatusChanged()
       })
+        .then(() => {
+          loadSources()
+          notifyOnlineSourceStatusChanged()
+        })
+        .catch(() => {
+          notify(
+            translate('online.sourceDeleteFailed', {
+              _: 'Failed to delete source',
+            }),
+            'warning',
+          )
+        })
     },
-    [loadSources, notifyOnlineSourceStatusChanged],
+    [loadSources, notify, notifyOnlineSourceStatusChanged, translate],
   )
 
   const handlePickUpload = React.useCallback(() => {
@@ -983,79 +1006,238 @@ const OnlineSetting = () => {
 
   const handleUploadChange = React.useCallback(
     async (event) => {
-      const file = event.target.files && event.target.files[0]
+      const files = Array.from(event.target.files || [])
       event.target.value = ''
-      if (!file) {
-        return
-      }
+      if (files.length === 0) return
 
-      if (!file.name.toLowerCase().endsWith('.js')) {
-        // eslint-disable-next-line no-console
-        console.error('Script parse failed: only .js files are supported', {
-          filename: file.name,
-        })
-        notify('Script parse failed', 'warning')
-        return
-      }
-
+      const failures = []
       try {
-        const content = await file.text()
-        const uploadScript = async (allowUnsafeVM = false) => {
-          const { json } = await httpClient('/api/online/source/upload', {
-            method: 'POST',
-            body: JSON.stringify({
-              filename: file.name,
-              content,
-              allowUnsafeVM,
-            }),
-            headers: new Headers({ 'Content-Type': 'application/json' }),
+        for (const [index, file] of files.entries()) {
+          setUploadingSources({
+            current: index + 1,
+            total: files.length,
+            filename: file.name,
           })
-
-          if (json && json.success === false) {
-            if (json.disabledVM) {
-              notify(json.message || 'Native VM mode is disabled on the server', 'warning')
-              return null
+          try {
+            if (!file.name.toLowerCase().endsWith('.js')) {
+              throw new Error('Only .js files are supported')
             }
-            if (json.requireUnsafe && !allowUnsafeVM) {
-              const confirmed = window.confirm(
-                json.message ||
-                'This script requires native VM mode and may introduce security risks. Continue?',
-              )
-              if (!confirmed) {
-                return null
+
+            const content = await file.text()
+            const uploadScript = async (allowUnsafeVM = false) => {
+              const controller = new AbortController()
+              const timer = setTimeout(() => controller.abort(), 30000)
+              let json
+              try {
+                const response = await httpClient('/api/online/source/upload', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    filename: file.name,
+                    content,
+                    allowUnsafeVM,
+                  }),
+                  headers: new Headers({ 'Content-Type': 'application/json' }),
+                  signal: controller.signal,
+                })
+                json = response.json
+              } catch (error) {
+                if (controller.signal.aborted) {
+                  throw new Error(
+                    translate('online.sourceUploadTimeout', {
+                      _: 'Import request timed out; refresh the list before retrying',
+                    }),
+                  )
+                }
+                throw error
+              } finally {
+                clearTimeout(timer)
               }
-              return uploadScript(true)
+
+              if (json && json.success === false) {
+                if (json.requireUnsafe && !json.disabledVM && !allowUnsafeVM) {
+                  const confirmed = window.confirm(
+                    `${file.name}\n\n${json.message || 'This script requires native VM mode and may introduce security risks. Continue?'}`,
+                  )
+                  if (!confirmed) return null
+                  return uploadScript(true)
+                }
+                throw new Error(
+                  json.message ||
+                    (json.disabledVM
+                      ? 'Native VM mode is disabled on the server'
+                      : 'Script parse failed'),
+                )
+              }
+              if (!json?.id) throw new Error('Invalid upload response')
+              return json
             }
-            throw new Error(json.message || 'Script parse failed')
+
+            const json = await uploadScript()
+            if (!json) continue
+            setSources((prev) => [
+              ...prev.filter((item) => item.id !== json.id),
+              json,
+            ])
+            notifyOnlineSourceStatusChanged()
+          } catch (e) {
+            // eslint-disable-next-line no-console
+            console.error('Script import failed', {
+              filename: file.name,
+              error: e,
+            })
+            failures.push(
+              `${file.name}: ${e?.message || 'Script parse failed'}`,
+            )
           }
-
-          return json
         }
-
-        const json = await uploadScript(false)
-        if (!json) {
-          return
+        if (failures.length > 0) {
+          notify(
+            translate('online.sourceUploadFailed', {
+              _: 'Failed to import: %{files}',
+              files: failures.join('; '),
+            }),
+            'warning',
+          )
         }
-        setSources((prev) => [
-          ...prev.filter((item) => item.id !== json.id),
-          json,
-        ])
-        notifyOnlineSourceStatusChanged()
-      } catch (e) {
-        // eslint-disable-next-line no-console
-        console.error('Script parse failed', {
-          filename: file.name,
-          message: e?.message,
-          status: e?.status,
-          body: e?.body,
-          stack: e?.stack,
-          error: e,
-        })
-        notify('Script parse failed', 'warning')
+      } finally {
+        setUploadingSources(null)
       }
     },
-    [notify, notifyOnlineSourceStatusChanged],
+    [notify, notifyOnlineSourceStatusChanged, translate],
   )
+
+  const closeUrlImport = React.useCallback(() => {
+    if (urlImporting) return
+    setUrlImportOpen(false)
+    setUrlImportURL('')
+    setUrlImportName('')
+    setUrlImportError('')
+  }, [urlImporting])
+
+  const describeUrlImportError = React.useCallback(
+    (json) => {
+      const stage = json?.stage || 'unknown'
+      const defaults = {
+        invalid_url:
+          'Invalid URL: only complete http:// or https:// links are supported',
+        redirect: 'Redirect rejected: too many redirects or unsupported target',
+        timeout: 'Download timed out',
+        network: 'Network error while downloading the script',
+        unauthorized:
+          'Access denied (HTTP %{status}); the key or token in the link may be invalid or expired',
+        http_status: 'Download failed (HTTP %{status})',
+        too_large: 'The script is too large',
+        not_script:
+          'The link did not return a JavaScript file; check the link, key or token',
+        validation: 'The script could not be loaded',
+        unsafe_vm: 'Native VM mode is disabled on the server',
+        save: 'Could not save the imported source',
+        unknown: 'Import failed',
+      }
+      const summary = translate(`online.urlImportStage.${stage}`, {
+        _: defaults[stage] || defaults.unknown,
+        status: json?.status || '',
+      })
+      const detail = json?.message
+      return detail && stage !== 'unauthorized' && stage !== 'http_status'
+        ? `${summary}: ${detail}`
+        : summary
+    },
+    [translate],
+  )
+
+  const handleUrlImport = React.useCallback(async () => {
+    const url = urlImportURL.trim()
+    if (!/^https?:\/\/\S+$/i.test(url)) {
+      setUrlImportError(describeUrlImportError({ stage: 'invalid_url' }))
+      return
+    }
+    setUrlImporting(true)
+    setUrlImportError('')
+
+    const importScript = async (allowUnsafeVM = false) => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 45000)
+      let json
+      try {
+        const response = await httpClient('/api/online/source/import', {
+          method: 'POST',
+          body: JSON.stringify({
+            url,
+            filename: urlImportName.trim(),
+            allowUnsafeVM,
+          }),
+          headers: new Headers({ 'Content-Type': 'application/json' }),
+          signal: controller.signal,
+        })
+        json = response.json
+      } catch (error) {
+        if (controller.signal.aborted) {
+          throw new Error(
+            translate('online.sourceUploadTimeout', {
+              _: 'Import request timed out; refresh the list before retrying',
+            }),
+          )
+        }
+        throw new Error(
+          error?.body?.message ||
+            (typeof error?.body === 'string' ? error.body : '') ||
+            error?.message ||
+            describeUrlImportError({ stage: 'unknown' }),
+        )
+      } finally {
+        clearTimeout(timer)
+      }
+
+      if (json && json.success === false) {
+        if (json.requireUnsafe && !json.disabledVM && !allowUnsafeVM) {
+          const confirmed = window.confirm(
+            json.message ||
+              'This script requires native VM mode and may introduce security risks. Continue?',
+          )
+          if (!confirmed) return null
+          return importScript(true)
+        }
+        throw new Error(describeUrlImportError(json))
+      }
+      if (!json?.id)
+        throw new Error(describeUrlImportError({ stage: 'unknown' }))
+      return json
+    }
+
+    try {
+      const json = await importScript()
+      if (!json) return
+      setSources((prev) => [
+        ...prev.filter((item) => item.id !== json.id),
+        json,
+      ])
+      notifyOnlineSourceStatusChanged()
+      notify(
+        translate('online.urlImportSuccess', {
+          _: 'Imported source: %{name}',
+          name: json.name || json.id,
+        }),
+        'info',
+      )
+      setUrlImportOpen(false)
+      setUrlImportURL('')
+      setUrlImportName('')
+    } catch (e) {
+      setUrlImportError(
+        e?.message || describeUrlImportError({ stage: 'unknown' }),
+      )
+    } finally {
+      setUrlImporting(false)
+    }
+  }, [
+    describeUrlImportError,
+    notify,
+    notifyOnlineSourceStatusChanged,
+    translate,
+    urlImportName,
+    urlImportURL,
+  ])
 
   const displaySources = React.useMemo(() => {
     const list = Array.isArray(sources) ? [...sources] : []
@@ -1466,7 +1648,9 @@ const OnlineSetting = () => {
                 }
               >
                 <MdDragIndicator className={classes.templateChipIcon} />
-                <span className={classes.templateChipLabel}>{tokenLabel(clip, translate)}</span>
+                <span className={classes.templateChipLabel}>
+                  {tokenLabel(clip, translate)}
+                </span>
               </div>
             ))}
             {availableTemplate.length === 0 && (
@@ -1495,7 +1679,9 @@ const OnlineSetting = () => {
                 }
               >
                 <MdDragIndicator className={classes.templateChipIcon} />
-                <span className={classes.templateChipLabel}>{tokenLabel(clip, translate)}</span>
+                <span className={classes.templateChipLabel}>
+                  {tokenLabel(clip, translate)}
+                </span>
               </div>
             ))}
             {nameTemplate.length === 0 && (
@@ -1653,6 +1839,73 @@ const OnlineSetting = () => {
         </DialogActions>
       </Dialog>
 
+      <Dialog
+        open={urlImportOpen}
+        onClose={closeUrlImport}
+        maxWidth="sm"
+        fullWidth
+      >
+        <DialogTitle>
+          {translate('online.addFromUrlTitle', { _: 'Add source from URL' })}
+        </DialogTitle>
+        <DialogContent dividers>
+          <TextField
+            autoFocus
+            fullWidth
+            margin="dense"
+            label={translate('online.sourceUrl', { _: 'Script URL' })}
+            placeholder="https://example.com/source.js?key=..."
+            value={urlImportURL}
+            onChange={(event) => setUrlImportURL(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !urlImporting) handleUrlImport()
+            }}
+            disabled={urlImporting}
+            inputProps={{
+              autoComplete: 'off',
+              spellCheck: 'false',
+            }}
+          />
+          <TextField
+            fullWidth
+            margin="dense"
+            label={translate('online.sourceUrlFilename', {
+              _: 'File name (optional)',
+            })}
+            placeholder="source.js"
+            value={urlImportName}
+            onChange={(event) => setUrlImportName(event.target.value)}
+            disabled={urlImporting}
+            inputProps={{ autoComplete: 'off' }}
+          />
+          <Typography variant="body2" color="textSecondary">
+            {translate('online.sourceUrlHint', {
+              _: 'The full link, including key or token parameters, is used only to download the script and is never shown again. Keys embedded in the script are kept as-is.',
+            })}
+          </Typography>
+          {urlImportError && (
+            <Typography variant="body2" color="error" style={{ marginTop: 8 }}>
+              {urlImportError}
+            </Typography>
+          )}
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={closeUrlImport} disabled={urlImporting}>
+            {translate('online.cancel', { _: 'Cancel' })}
+          </Button>
+          <Button
+            onClick={handleUrlImport}
+            color="primary"
+            variant="contained"
+            disabled={urlImporting || !urlImportURL.trim()}
+          >
+            {urlImporting
+              ? translate('online.urlImporting', { _: 'Importing...' })
+              : translate('online.import', { _: 'Import' })}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
       <div className={classes.pageTitle}>
         <MdSettings className={classes.titleIcon} size={20} />
         <Typography variant="h6">
@@ -1672,6 +1925,8 @@ const OnlineSetting = () => {
           ref={uploadInputRef}
           type="file"
           accept=".js,application/javascript,text/javascript"
+          multiple
+          disabled={!!uploadingSources}
           style={{ display: 'none' }}
           onChange={handleUploadChange}
         />
@@ -1681,9 +1936,31 @@ const OnlineSetting = () => {
           className={classes.manageButton}
           startIcon={<MdAdd />}
           onClick={handlePickUpload}
+          disabled={!!uploadingSources}
         >
-          {translate('online.manageOrAdd', { _: 'Add' })}
+          {uploadingSources
+            ? translate('online.importingSources', {
+                _: 'Importing %{current}/%{total}: %{filename}',
+                ...uploadingSources,
+              })
+            : translate('online.manageOrAdd', { _: 'Add' })}
         </Button>
+        <Button
+          variant="outlined"
+          color="primary"
+          className={classes.manageButton}
+          startIcon={<MdLink />}
+          onClick={() => setUrlImportOpen(true)}
+          disabled={!!uploadingSources || urlImporting}
+          style={{ marginLeft: 8 }}
+        >
+          {translate('online.addFromUrl', { _: 'Add from URL' })}
+        </Button>
+        <Typography variant="body2" color="textSecondary">
+          {translate('online.addSourcesHint', {
+            _: 'Select multiple files with Ctrl (Cmd on Mac) or Shift.',
+          })}
+        </Typography>
       </div>
 
       {displaySources.map((item) => (
@@ -1729,11 +2006,13 @@ const OnlineSetting = () => {
                   <div className={classes.sourceMeta}>
                     <span>{item.author}</span>
                     <span>{toDisplaySize(item.size)}</span>
-                    <Chip
-                      size="small"
-                      label={item.version}
-                      className={classes.tag}
-                    />
+                    {item.version && (
+                      <Chip
+                        size="small"
+                        label={item.version}
+                        className={classes.tag}
+                      />
+                    )}
                     <Chip
                       size="small"
                       icon={<MdCheckCircle size={14} />}

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -41,6 +42,8 @@ type nodeScriptExecutionResult struct {
 	InitCallback    bool     `json:"initCallback"`
 	RequestCallback bool     `json:"requestCallback"`
 }
+
+const scriptInitTimeout = onlineDownloadScriptTimeout
 
 const scriptExecutorBootstrap = `
 (function() {
@@ -138,8 +141,9 @@ const nodeValidationBootstrap = `
 const vm = require('vm');
 const crypto = require('crypto');
 const zlib = require('zlib');
+` + nodeOnlineScriptAPI + `
 const vmTimeout = Number(process.env.ND_VM_TIMEOUT_MS || '5000');
-const initTimeoutMs = Number(process.env.ND_INIT_TIMEOUT_MS || '3000');
+const initTimeoutMs = Number(process.env.ND_INIT_TIMEOUT_MS || '12000');
 const allowUnsafeVM = process.env.ND_UNSAFE_VM === 'true';
 
 // Downgrade Node's default fatal handling of unhandled rejections and
@@ -165,13 +169,16 @@ let script = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', chunk => { script += chunk; });
 process.stdin.on('end', async () => {
+	const separator = script.indexOf('\n');
+	const scriptInfo = JSON.parse(script.slice(0, separator));
+	script = script.slice(separator + 1);
 	let registeredSources = {};
 	let requestCallback = false;
 	let initResolve;
-	let initReject;
-	const initPromise = new Promise((resolve, reject) => {
+	let updateReported = false;
+	let initReported = false;
+	const initPromise = new Promise(resolve => {
 		initResolve = resolve;
-		initReject = reject;
 	});
 
 	const decontextify = (data) => {
@@ -191,19 +198,16 @@ process.stdin.on('end', async () => {
 			md5: (str) => crypto.createHash('md5').update(String(str ?? '')).digest('hex'),
 			aesEncrypt: (buffer) => buffer,
 			aesDecrypt: (buffer) => buffer,
-			rsaEncrypt: (buffer) => buffer,
+			rsaEncrypt: lxRSAEncrypt,
 			randomBytes: (size) => crypto.randomBytes(size),
 		},
-		zlib: {
-			inflate: (buffer) => zlib.inflateSync(Buffer.from(buffer)),
-			deflate: (buffer) => zlib.deflateSync(Buffer.from(buffer)),
-		},
+		zlib: lxZlib,
 	};
 
 	const lxObject = {
 		version: '2.0.0',
 		env: 'desktop',
-		platform: 'web',
+		currentScriptInfo: { ...scriptInfo, rawScript: script },
 		EVENT_NAMES: {
 			request: 'request',
 			inited: 'inited',
@@ -211,21 +215,29 @@ process.stdin.on('end', async () => {
 		},
 		utils: lxUtils,
 		request: (url, options, callback) => {
-			const resp = { status: 200, statusText: 'OK', data: '', body: '', headers: {} };
-			if (typeof callback === 'function') callback(resp);
-			return Promise.resolve(resp);
+			const resp = { statusCode: 200, statusMessage: 'OK', headers: {}, bytes: 0, raw: Buffer.alloc(0), body: '' };
+			const timer = setTimeout(() => {
+				if (typeof callback === 'function') callback(null, resp, resp.body);
+			}, 0);
+			return () => clearTimeout(timer);
 		},
-		send: (eventName, data) => {
+		send: async (eventName, data) => {
 			const dData = decontextify(data);
 			if (eventName === 'inited') {
+				if (initReported) throw new Error('Script is inited');
+				initReported = true;
 				if (dData && dData.sources) registeredSources = dData.sources;
 				if (initResolve) initResolve();
 			} else if (eventName === 'updateAlert') {
-				if (initReject) initReject(new Error('A new version was detected and requires an update'));
+				if (updateReported) throw new Error('The update alert can only be called once');
+				updateReported = true;
+			} else {
+				throw new Error('Unsupported send event');
 			}
 		},
-		on: (eventName, handler) => {
-			if (eventName === 'request' && typeof handler === 'function') requestCallback = true;
+		on: async (eventName, handler) => {
+			if (eventName !== 'request' || typeof handler !== 'function') throw new Error('Unsupported event or invalid request handler');
+			requestCallback = true;
 		},
 	};
 
@@ -320,7 +332,7 @@ process.stdin.on('end', async () => {
 			initCallback: true,
 			requestCallback,
 		};
-		process.stdout.write(JSON.stringify(result));
+		process.stdout.write(JSON.stringify(result), () => process.exit(0));
 	} catch (err) {
 		process.stdout.write(JSON.stringify({
 			valid: false,
@@ -328,7 +340,7 @@ process.stdin.on('end', async () => {
 			error: err && err.message ? err.message : String(err),
 			initCallback: false,
 			requestCallback,
-		}));
+		}), () => process.exit(0));
 	}
 });
 `
@@ -366,11 +378,18 @@ func (se *ScriptExecutor) executeWithNodeVM(ctx context.Context, scriptContent s
 		return nil, exec.ErrNotFound
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, se.timeout+scriptInitTimeout+2*time.Second)
+	defer cancel()
+	scriptInfo, err := json.Marshal(extractMetadataFromCode(scriptContent).scriptInfo())
+	if err != nil {
+		return nil, err
+	}
 	cmd := exec.CommandContext(ctx, "node", "-e", nodeValidationBootstrap)
-	cmd.Stdin = bytes.NewBufferString(scriptContent)
+	cmd.WaitDelay = time.Second
+	cmd.Stdin = io.MultiReader(bytes.NewReader(scriptInfo), strings.NewReader("\n"), strings.NewReader(scriptContent))
 	cmd.Env = append(execEnv(),
 		fmt.Sprintf("ND_VM_TIMEOUT_MS=%d", se.timeout.Milliseconds()),
-		"ND_INIT_TIMEOUT_MS=3000",
+		fmt.Sprintf("ND_INIT_TIMEOUT_MS=%d", scriptInitTimeout.Milliseconds()),
 		fmt.Sprintf("ND_UNSAFE_VM=%t", se.allowUnsafeVM),
 	)
 
@@ -389,6 +408,9 @@ func (se *ScriptExecutor) executeWithNodeVM(ctx context.Context, scriptContent s
 	// successfully.
 	runErr := cmd.Run()
 	warning := strings.TrimSpace(stderr.String())
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("script execution interrupted: %w", ctx.Err())
+	}
 
 	var nodeResult nodeScriptExecutionResult
 	stdoutJSON := bytes.TrimSpace(stdout.Bytes())
@@ -473,22 +495,33 @@ func (se *ScriptExecutor) executeWithGoja(ctx context.Context, scriptContent str
 
 	// lx.on(event, callback) - register event handlers
 	lx := vm.NewObject()
+	resolved := func(value any) goja.Value {
+		promise, resolve, _ := vm.NewPromise()
+		if err := resolve(value); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return vm.ToValue(promise)
+	}
+	rejected := func(message string) goja.Value {
+		promise, _, reject := vm.NewPromise()
+		if err := reject(vm.NewGoError(errors.New(message))); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return vm.ToValue(promise)
+	}
 
 	// lx.send(event, data) - used to report initialization and send results
+	updateReported := false
 	sendFunc := func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) < 2 {
-			return goja.Undefined()
-		}
-
-		eventArg := call.Arguments[0]
-		dataArg := call.Arguments[1]
-
-		event := eventArg.String()
-		if event == "inited" {
+		switch call.Argument(0).String() {
+		case "inited":
+			if result.InitCallback {
+				return rejected("Script is inited")
+			}
 			result.InitCallback = true
 
 			// Extract sources from the data object
-			if dataObj, ok := dataArg.(*goja.Object); ok {
+			if dataObj, ok := call.Argument(1).(*goja.Object); ok {
 				sourcesVal := dataObj.Get("sources")
 				if sourcesVal != nil && !goja.IsUndefined(sourcesVal) {
 					if sourcesObj, ok := sourcesVal.(*goja.Object); ok {
@@ -496,47 +529,45 @@ func (se *ScriptExecutor) executeWithGoja(ctx context.Context, scriptContent str
 					}
 				}
 			}
+		case "updateAlert":
+			if updateReported {
+				return rejected("The update alert can only be called once")
+			}
+			updateReported = true
+		default:
+			return rejected("Unsupported send event")
 		}
 
-		return goja.Undefined()
+		return resolved(goja.Undefined())
 	}
 
 	// lx.on(event, callback) - register event handlers
 	onFunc := func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) < 2 {
-			return goja.Undefined()
+		if _, ok := goja.AssertFunction(call.Argument(1)); !ok || call.Argument(0).String() != "request" {
+			return rejected("Unsupported event or invalid request handler")
 		}
-
-		eventArg := call.Arguments[0]
-		callbackArg := call.Arguments[1]
-
-		event := eventArg.String()
-		if event == "request" {
-			// Check if the argument is actually a function
-			_, isFunc := goja.AssertFunction(callbackArg)
-			if isFunc {
-				result.RequestCallback = true
-			}
-		}
-
-		return goja.Undefined()
+		result.RequestCallback = true
+		return resolved(goja.Undefined())
 	}
 
 	// lx.request(url, options, callback) - mock HTTP request
 	requestFunc := func(call goja.FunctionCall) goja.Value {
 		resp := vm.NewObject()
-		_ = resp.Set("status", 200)
-		_ = resp.Set("statusText", "OK")
-		_ = resp.Set("data", "")
+		_ = resp.Set("statusCode", 200)
+		_ = resp.Set("statusMessage", "OK")
+		_ = resp.Set("bytes", 0)
+		_ = resp.Set("raw", vm.NewArrayBuffer(nil))
 		_ = resp.Set("body", "")
 		_ = resp.Set("headers", vm.NewObject())
 
 		if len(call.Arguments) >= 3 {
 			if callback, ok := goja.AssertFunction(call.Arguments[2]); ok {
-				_, _ = callback(goja.Undefined(), resp)
+				if _, err := callback(goja.Undefined(), goja.Null(), resp, vm.ToValue("")); err != nil {
+					panic(err)
+				}
 			}
 		}
-		return resp
+		return vm.ToValue(func() {})
 	}
 
 	// lx.utils - utility functions
@@ -580,16 +611,10 @@ func (se *ScriptExecutor) executeWithGoja(ctx context.Context, scriptContent str
 	// zlib utilities
 	zlib := vm.NewObject()
 	_ = zlib.Set("inflate", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 {
-			return vm.ToValue("")
-		}
-		return call.Arguments[0]
+		return resolved(call.Argument(0))
 	})
 	_ = zlib.Set("deflate", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 {
-			return vm.ToValue("")
-		}
-		return call.Arguments[0]
+		return resolved(call.Argument(0))
 	})
 	_ = utils.Set("zlib", zlib)
 
@@ -610,7 +635,11 @@ func (se *ScriptExecutor) executeWithGoja(ctx context.Context, scriptContent str
 
 	_ = lx.Set("version", "2.0.0")
 	_ = lx.Set("env", "desktop")
-	_ = lx.Set("platform", "web")
+	info := extractMetadataFromCode(scriptContent).scriptInfo()
+	_ = lx.Set("currentScriptInfo", map[string]string{
+		"name": info.Name, "description": info.Description, "version": info.Version,
+		"author": info.Author, "homepage": info.Homepage, "rawScript": scriptContent,
+	})
 	_ = lx.Set("EVENT_NAMES", map[string]string{
 		"request":     "request",
 		"inited":      "inited",
@@ -820,7 +849,7 @@ func ValidateScriptExecutionWithOptions(scriptContent string, allowUnsafeVM bool
 	return executor.Execute(context.Background(), scriptContent)
 }
 
-// ValidateScriptWithMetadata validates script has both metadata and proper execution
+// ValidateScriptWithMetadata extracts optional metadata and validates execution.
 func ValidateScriptWithMetadata(scriptContent string) (bool, scriptMetadata, []string, string) {
 	meta, result := ValidateScriptWithMetadataOptions(scriptContent, false)
 	if !result.Valid {
@@ -830,11 +859,13 @@ func ValidateScriptWithMetadata(scriptContent string) (bool, scriptMetadata, []s
 }
 
 func ValidateScriptWithMetadataOptions(scriptContent string, allowUnsafeVM bool) (scriptMetadata, *ScriptExecutionResult) {
-	// First check metadata
+	return validateScriptWithMetadataContext(context.Background(), scriptContent, allowUnsafeVM)
+}
+
+func validateScriptWithMetadataContext(ctx context.Context, scriptContent string, allowUnsafeVM bool) (scriptMetadata, *ScriptExecutionResult) {
 	meta := extractMetadataFromCode(scriptContent)
 
-	// Then check execution
 	executor := NewScriptExecutorWithOptions(5*time.Second, allowUnsafeVM)
-	result := executor.Execute(context.Background(), scriptContent)
+	result := executor.Execute(ctx, scriptContent)
 	return meta, result
 }

@@ -41,6 +41,7 @@ openspec/
 go.work*
 .worktrees/
 lxserver-main/
+lxmusic-desktop/
 source-scripts/
 .playwright-mcp/
 
