@@ -2558,6 +2558,61 @@ func TestOnlineEmbedSniffAudioFormat(t *testing.T) {
 	}
 }
 
+func TestOnlineDownloadFileNameForContent(t *testing.T) {
+	mp3Bytes := []byte("ID3\x04\x00\x00\x00\x00\x00\x00audio")
+	flacBytes := []byte("fLaC\x00\x00\x00\x22")
+	oggBytes := []byte("OggS\x00\x02\x00\x00")
+	cases := []struct {
+		name     string
+		fileName string
+		head     []byte
+		want     string
+	}{
+		{"url-ext-flac-but-mp3-bytes", "Song-Artist.flac", mp3Bytes, "Song-Artist.mp3"},
+		{"url-ext-mp3-but-flac-bytes", "Song-Artist.mp3", flacBytes, "Song-Artist.flac"},
+		{"matching-ext-kept", "Song-Artist.mp3", mp3Bytes, "Song-Artist.mp3"},
+		{"equivalent-ext-kept", "Song-Artist.opus", oggBytes, "Song-Artist.opus"},
+		{"dot-in-title-not-treated-as-ext", "Mr. Brown", flacBytes, "Mr. Brown.flac"},
+		{"unknown-bytes-unchanged", "Song-Artist.flac", []byte("hello world"), "Song-Artist.flac"},
+		{"ape-bytes-get-ape-ext", "Song-Artist.flac", []byte("MAC \x96\x0f\x00\x00"), "Song-Artist.ape"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "nd-online-download-123")
+			if err := os.WriteFile(p, tc.head, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := onlineDownloadFileNameForContent(tc.fileName, p); got != tc.want {
+				t.Fatalf("onlineDownloadFileNameForContent(%q) = %q, want %q", tc.fileName, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestOnlineDownloadQualityMismatch(t *testing.T) {
+	cases := []struct {
+		quality  string
+		format   string
+		mismatch bool
+	}{
+		{"128k", "flac", true},
+		{"128k", "ape", true},
+		{"320k", "wav", true},
+		{"128k", "mp3", false},
+		{"ape", "mp3", true},
+		{"flac", "aac", true},
+		{"ape", "ape", false},
+		{"flac24bit", "flac", false},
+		{"128k", "", false},
+	}
+	for _, tc := range cases {
+		got := onlineDownloadQualityMismatch(tc.quality, tc.format) != ""
+		if got != tc.mismatch {
+			t.Errorf("onlineDownloadQualityMismatch(%q, %q) mismatch = %v, want %v", tc.quality, tc.format, got, tc.mismatch)
+		}
+	}
+}
+
 // runEmbeddedCommand is a tiny helper that runs a command and
 // returns its combined output as a string. We use this from the
 // embed integration test so a failure includes the actual ffmpeg

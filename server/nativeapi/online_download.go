@@ -1271,6 +1271,20 @@ func runOnlineServerDownloadTask(taskID string) {
 			fetchErr = fmt.Errorf("download stalled: no bytes received within %s", onlineDownloadTaskStallTimeout)
 		}
 		if fetchErr == nil {
+			warnOnlineDownloadQualityMismatch(attemptCtx, result.FilePath, quality, sourceName)
+			if corrected := onlineDownloadFileNameForContent(fileName, result.FilePath); corrected != fileName {
+				correctedStaging := uniqueOnlineDownloadStagingPath(corrected)
+				if renameErr := os.Rename(result.FilePath, correctedStaging); renameErr != nil {
+					log.Warn(attemptCtx, "Online server download: failed to fix file extension", "task", taskID, "file", result.FilePath, "err", renameErr)
+				} else {
+					result.FilePath = correctedStaging
+					correctedFinal := uniqueOnlineDownloadPath(downloadDir, corrected)
+					updateOnlineDownloadTask(taskID, func(t *onlineDownloadTask) {
+						t.FileName = corrected
+						t.FilePath = correctedFinal
+					})
+				}
+			}
 			finalPath, embedErr := embedOnlineServerDownloadMetadata(attemptCtx, task, candidate, quality, result.FilePath)
 			if embedErr != nil {
 				cleanupPath := finalPath
@@ -2288,6 +2302,8 @@ func sourceLabel(source string) string {
 	return source
 }
 
+var onlineKnownAudioExts = map[string]bool{"mp3": true, "flac": true, "ape": true, "m4a": true, "aac": true, "ogg": true, "wav": true, "wma": true, "opus": true}
+
 // onlineDownloadFileName composes the on-disk file name for a
 // downloaded song. The user-configurable `nameTemplate` controls the
 // order of the parts (e.g. [song_title, quality, artist] -> "Song-320k-Artist"),
@@ -2334,13 +2350,84 @@ func onlineDownloadFileName(songInfo map[string]any, quality string, nameTemplat
 	ext := strings.ToLower(strings.TrimPrefix(urlExt, "."))
 	// Only accept well-known audio/container extensions to avoid
 	// leaking API path segments.
-	knownExts := map[string]bool{"mp3": true, "flac": true, "ape": true, "m4a": true, "aac": true, "ogg": true, "wav": true, "wma": true, "opus": true}
-	if !knownExts[ext] {
+	if !onlineKnownAudioExts[ext] {
 		// Leave extension-less; fetchOnlineDownloadToTempFile /
 		// downloadOnlineServerTaskToPath will add it from Content-Type.
 		return base
 	}
 	return base + "." + ext
+}
+
+var onlineSniffedFormatExt = map[string]string{
+	"mp3": "mp3", "flac": "flac", "ape": "ape", "ogg": "ogg", "wav": "wav", "mp4": "m4a", "aac": "aac",
+}
+
+var onlineLosslessFormats = map[string]bool{"flac": true, "ape": true, "wav": true}
+
+// onlineDownloadSniffFormat extends the embed sniffer with APE, which the embed pipeline
+// must not see because ffmpeg has no APE muxer.
+func onlineDownloadSniffFormat(audioPath string) string {
+	if f, err := os.Open(audioPath); err == nil {
+		head := make([]byte, 4)
+		n, _ := io.ReadFull(f, head)
+		_ = f.Close()
+		if n == 4 && string(head) == "MAC " {
+			return "ape"
+		}
+	}
+	format, _ := onlineEmbedSniffAudioFormat(audioPath)
+	return format
+}
+
+var onlineEquivalentAudioExts = map[string][]string{
+	"ogg": {"ogg", "oga", "opus"},
+	"m4a": {"m4a", "mp4", "m4b"},
+}
+
+// onlineDownloadFileNameForContent swaps fileName's extension for the one matching the
+// downloaded bytes, since resolved URL paths don't always reflect the real container.
+func onlineDownloadFileNameForContent(fileName string, audioPath string) string {
+	sniffedExt := onlineSniffedFormatExt[onlineDownloadSniffFormat(audioPath)]
+	if sniffedExt == "" {
+		return fileName
+	}
+	rawExt := filepath.Ext(fileName)
+	currentExt := strings.ToLower(strings.TrimPrefix(rawExt, "."))
+	if currentExt == sniffedExt || containsString(onlineEquivalentAudioExts[sniffedExt], currentExt) {
+		return fileName
+	}
+	base := fileName
+	if onlineKnownAudioExts[currentExt] {
+		base = strings.TrimSuffix(fileName, rawExt)
+	}
+	return base + "." + sniffedExt
+}
+
+// warnOnlineDownloadQualityMismatch logs when a source script ignored the requested
+// quality, which otherwise only surfaces as a surprising file type for the user.
+func warnOnlineDownloadQualityMismatch(ctx context.Context, audioPath string, quality string, sourceName string) {
+	format := onlineDownloadSniffFormat(audioPath)
+	if msg := onlineDownloadQualityMismatch(quality, format); msg != "" {
+		log.Warn(ctx, msg, "quality", quality, "format", format, "source", sourceName)
+	}
+}
+
+func onlineDownloadQualityMismatch(quality string, format string) string {
+	if format == "" {
+		return ""
+	}
+	lossless := onlineLosslessFormats[format]
+	switch strings.ToLower(strings.TrimSpace(quality)) {
+	case "128k", "320k":
+		if lossless {
+			return "Online download: source returned lossless audio for a lossy quality request"
+		}
+	case "flac", "flac24bit", "ape", "hires", "master":
+		if !lossless {
+			return "Online download: source returned lossy audio for a lossless quality request"
+		}
+	}
+	return ""
 }
 
 // sanitizeNameTemplate returns the input template with unknown
@@ -2615,6 +2702,7 @@ func runOnlineDownloadTask(taskID string, songSource string, normalized map[stri
 			fetchErr = fmt.Errorf("download stalled: no bytes received within %s", onlineDownloadTaskStallTimeout)
 		}
 		if fetchErr == nil {
+			warnOnlineDownloadQualityMismatch(ctx, result.FilePath, quality, sourceName)
 			// Embed success is part of task success when embed mode
 			// is enabled. Any metadata/lyric embed failure marks the
 			// task failed and removes the downloaded file.
@@ -2883,6 +2971,7 @@ func fetchOnlineDownloadToTempFile(
 	if !strings.Contains(finalName, ".") {
 		finalName = finalName + detectFileExtension(contentType, resp.Request.URL.Path)
 	}
+	finalName = onlineDownloadFileNameForContent(finalName, tmpPath)
 
 	return &fetchedOnlineTempFile{
 		FilePath:    tmpPath,
