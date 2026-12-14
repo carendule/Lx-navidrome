@@ -207,6 +207,7 @@ process.stdin.on('end', async () => {
 	const lxObject = {
 		version: '2.0.0',
 		env: 'desktop',
+		platform: 'web',
 		currentScriptInfo: { ...scriptInfo, rawScript: script },
 		EVENT_NAMES: {
 			request: 'request',
@@ -287,8 +288,8 @@ process.stdin.on('end', async () => {
 		crypto,
 		module: { exports: {} },
 		exports: {},
-		require: allowUnsafeVM ? require : () => { throw new Error('REQUIRE_UNSAFE_VM'); },
 	};
+	if (allowUnsafeVM) sandbox.require = require;
 	sandbox.global = sandbox;
 	sandbox.window = sandbox;
 	sandbox.globalThis = sandbox;
@@ -465,6 +466,7 @@ func isUnsafeVMRequiredError(errMsg string) bool {
 	}
 	patterns := []string{
 		"REQUIRE_UNSAFE_VM",
+		"require is not defined",
 		"contextified object",
 		"Operation not allowed",
 	}

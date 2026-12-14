@@ -431,6 +431,8 @@ function createRuntime(payload) {
   const lxObject = {
     version: '2.0.0',
     env: 'desktop',
+    // Fingerprinting scripts (e.g. ikun) report a missing platform to their API and get served anti-leech audio.
+    platform: 'web',
     currentScriptInfo: { ...payload.scriptInfo, rawScript: payload.script },
     EVENT_NAMES: { request: 'request', inited: 'inited', updateAlert: 'updateAlert' },
     utils: {
@@ -515,8 +517,9 @@ function createRuntime(payload) {
     crypto,
     module: { exports: {} },
     exports: {},
-    require: allowUnsafe ? require : () => { throw new Error('REQUIRE_UNSAFE_VM'); },
   };
+  // A global require (even a throwing stub) is fingerprinted as a non-lx environment, so only expose it in unsafe mode.
+  if (allowUnsafe) sandbox.require = require;
   sandbox.global = sandbox;
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
