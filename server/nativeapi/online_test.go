@@ -280,9 +280,9 @@ func TestSourceLabel(t *testing.T) {
 }
 
 func TestOnlineSourceActionsWithEncodedIDs(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	conf.Server.DataFolder = conf.NewDir(t.TempDir())
-	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+	oldDataFolder := conf.Server().DataFolder
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(t.TempDir()) })
+	t.Cleanup(func() { conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder }) })
 
 	router := chi.NewRouter()
 	(&Router{}).addOnlineSourceRoute(router)
@@ -334,10 +334,10 @@ func TestOnlineSourceActionsWithEncodedIDs(t *testing.T) {
 }
 
 func TestLoadEnabledSourcesForSongEmptyWhenNoSources(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	t.Cleanup(func() { conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder }) })
 
 	got, err := loadEnabledSourcesForSong("wy")
 	if err != nil {
@@ -349,10 +349,10 @@ func TestLoadEnabledSourcesForSongEmptyWhenNoSources(t *testing.T) {
 }
 
 func TestLoadEnabledSourcesForSongHonorsEnabledAndSupported(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	t.Cleanup(func() { conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder }) })
 
 	sources := []onlineSource{
 		{ID: "a", Name: "alpha", Enabled: false, SupportedSources: []string{"wy"}},
@@ -396,10 +396,10 @@ func TestLoadEnabledSourcesForSongHonorsEnabledAndSupported(t *testing.T) {
 // TestRunOnlineDownloadTaskFailsWhenNoCandidates: 没有任何支持 songSource
 // 的启用源时，runOnlineDownloadTask 必须立即 fail（不会无限重试）。
 func TestRunOnlineDownloadTaskFailsWhenNoCandidates(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	t.Cleanup(func() { conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder }) })
 
 	if err := saveOnlineSources(nil); err != nil {
 		t.Fatal(err)
@@ -461,10 +461,10 @@ func TestOnlineServerDownloadTaskViewIncludesSourceName(t *testing.T) {
 // TestCreateOnlineServerDownloadTaskDoesNotResolveYet: 任务入列时不应要求
 // 解析成功——必须先入列再异步解析（用户可见 "queued/resolving" 状态）。
 func TestCreateOnlineServerDownloadTaskDoesNotResolveYet(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	t.Cleanup(func() { conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder }) })
 
 	songInfo := map[string]any{
 		"name":   "海屿你",
@@ -513,10 +513,10 @@ func TestCreateOnlineServerDownloadTaskDoesNotResolveYet(t *testing.T) {
 // TestRunOnlineServerDownloadTaskFailsWhenNoCandidates: 没有任何支持 songSource
 // 的启用源时，runOnlineServerDownloadTask 必须立即 fail。
 func TestRunOnlineServerDownloadTaskFailsWhenNoCandidates(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	t.Cleanup(func() { conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder }) })
 
 	if err := saveOnlineSources(nil); err != nil {
 		t.Fatal(err)
@@ -568,10 +568,10 @@ func TestRunOnlineServerDownloadTaskFailsWhenNoCandidates(t *testing.T) {
 // 不会退出外层函数,下一个 candidate 会重置 task 状态,本测试保护此
 // 修复。
 func TestServerFallback_DoesNotReenterLoopOnSuccess(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	t.Cleanup(func() { conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder }) })
 
 	if err := saveOnlineSources([]onlineSource{
 		{ID: "a", Name: "alpha", Enabled: true, EnabledOrder: 1, SupportedSources: []string{"wy"}},
@@ -646,10 +646,10 @@ func TestServerFallback_DoesNotReenterLoopOnSuccess(t *testing.T) {
 // fallback 循环才能把它回放给 resolve 脚本,避免脚本拿到 task ID 而
 // 不是真实歌曲 ID 拼出错误的 URL。
 func TestCreateOnlineServerDownloadTaskPreservesSongInfo(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	t.Cleanup(func() { conf.Server.DataFolder = oldDataFolder })
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	t.Cleanup(func() { conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder }) })
 
 	songInfo := map[string]any{
 		"name":     "海屿你",
@@ -4068,11 +4068,11 @@ func TestExtractSupportedSources(t *testing.T) {
 }
 
 func TestCreateOnlineSourceUsesRuntimeSources(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
 	}()
 
 	script := `
@@ -4115,14 +4115,14 @@ lx.on('request', function (data) {
 }
 
 func TestLoadOnlineSourceSettingsDefaultsToMusicFolder(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	settings, err := loadOnlineSourceSettings()
@@ -4136,14 +4136,14 @@ func TestLoadOnlineSourceSettingsDefaultsToMusicFolder(t *testing.T) {
 }
 
 func TestSaveOnlineSourceSettingsPersistsDownloadPath(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	expected := filepath.Join(tmpDir, "downloads")
@@ -4162,11 +4162,11 @@ func TestSaveOnlineSourceSettingsPersistsDownloadPath(t *testing.T) {
 }
 
 func TestLoadOnlineSourceSettingsDefaultsLyricaBaseURL(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
+	oldDataFolder := conf.Server().DataFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
 	}()
 
 	settings, err := loadOnlineSourceSettings()
@@ -4180,14 +4180,14 @@ func TestLoadOnlineSourceSettingsDefaultsLyricaBaseURL(t *testing.T) {
 }
 
 func TestSaveOnlineSourceSettingsPreservesLyricaBaseURLWhenOmitted(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = filepath.Join(tmpDir, "music")
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = filepath.Join(tmpDir, "music") })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	if err := saveOnlineSourceSettings(onlineSourceSettings{
@@ -4298,14 +4298,14 @@ func TestValidateOnlineSourceScript(t *testing.T) {
 }
 
 func TestLoadOnlineSourceSettingsDefaultsNameTemplate(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	settings, err := loadOnlineSourceSettings()
@@ -4324,14 +4324,14 @@ func TestLoadOnlineSourceSettingsDefaultsNameTemplate(t *testing.T) {
 }
 
 func TestSaveOnlineSourceSettingsPersistsNameTemplate(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	want := []string{"歌名", "歌手", "专辑"}
@@ -4362,14 +4362,14 @@ func TestLoadOnlineSourceSettingsDefaultsEmbedModeToMetadata(t *testing.T) {
 	// user's first download after install still gets cover /
 	// tags (no lyric until the user opts into "all" via the
 	// settings panel).
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	settings, err := loadOnlineSourceSettings()
@@ -4391,14 +4391,14 @@ func TestLoadOnlineSourceSettingsDefaultsEmbedModeToMetadata(t *testing.T) {
 // preserve whatever mode the user previously chose when the
 // frontend form payload omits the field.
 func TestSaveOnlineSourceSettingsPreservesEmbedModeWhenOmitted(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	// Pre-seed settings with EmbedMode=embedModeNone via the
@@ -4443,14 +4443,14 @@ func TestSaveOnlineSourceSettingsPreservesEmbedModeWhenOmitted(t *testing.T) {
 // default to embedModeMetadata so the embed pipeline runs on their
 // first download.
 func TestSaveOnlineSourceSettingsFreshInstallDefaultsEmbedMode(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	// First save — no prior settings on disk.
@@ -4479,14 +4479,14 @@ func TestSaveOnlineSourceSettingsFreshInstallDefaultsEmbedMode(t *testing.T) {
 // file is rewritten with the new field so the next load doesn't
 // have to migrate again.
 func TestLoadOnlineSourceSettingsOldFileUpgradesEmbedMetadataToEmbedMode(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	// Write a settings.json that mirrors the legacy schema:
@@ -4530,14 +4530,14 @@ func TestLoadOnlineSourceSettingsOldFileUpgradesEmbedMetadataToEmbedMode(t *test
 // persists the migration when the legacy field was the only
 // signal we had.
 func TestLoadOnlineSourceSettingsLegacyEmbedMetadataFalseUpgradesToNone(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	legacySettings := `{
@@ -4569,14 +4569,14 @@ func TestLoadOnlineSourceSettingsLegacyEmbedMetadataFalseUpgradesToNone(t *testi
 // back. It also guards against a save handler that re-defaults
 // the field on every write.
 func TestSaveOnlineSourceSettingsRoundTripsEmbedMode(t *testing.T) {
-	oldDataFolder := conf.Server.DataFolder
-	oldMusicFolder := conf.Server.MusicFolder
+	oldDataFolder := conf.Server().DataFolder
+	oldMusicFolder := conf.Server().MusicFolder
 	tmpDir := t.TempDir()
-	conf.Server.DataFolder = conf.NewDir(tmpDir)
-	conf.Server.MusicFolder = "/music/default"
+	conf.Update(func(o *conf.Options) { o.DataFolder = conf.NewDir(tmpDir) })
+	conf.Update(func(o *conf.Options) { o.MusicFolder = "/music/default" })
 	defer func() {
-		conf.Server.DataFolder = oldDataFolder
-		conf.Server.MusicFolder = oldMusicFolder
+		conf.Update(func(o *conf.Options) { o.DataFolder = oldDataFolder })
+		conf.Update(func(o *conf.Options) { o.MusicFolder = oldMusicFolder })
 	}()
 
 	cases := []struct {

@@ -2478,7 +2478,7 @@ func deleteOnlineDownloadTask(id string) {
 //
 // IMPORTANT: the on-disk FilePath is only deleted for browser-mode
 // tasks. Server-mode tasks write directly into the user's music
-// library (task.DownloadDir == conf.Server.MusicFolder), so their
+// library (task.DownloadDir == conf.Server().MusicFolder), so their
 // FilePath points at a file that has already been scanned and imported
 // into the Navidrome library. Deleting it here would silently
 // disappear the user's music the next time the watcher scans and

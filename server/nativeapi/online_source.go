@@ -658,7 +658,7 @@ func writeJSON(w http.ResponseWriter, payload any) {
 }
 
 func onlineSourcesRoot() string {
-	return filepath.Join(conf.Server.DataFolder.String(), "online-sources")
+	return filepath.Join(conf.Server().DataFolder.String(), "online-sources")
 }
 
 func onlineScriptsDir() string {
@@ -674,7 +674,7 @@ func onlineSettingsPath() string {
 }
 
 func defaultOnlineDownloadPath() string {
-	return strings.TrimSpace(conf.Server.MusicFolder)
+	return strings.TrimSpace(conf.Server().MusicFolder)
 }
 
 func loadOnlineSourceSettings() (onlineSourceSettings, error) {

@@ -12,4 +12,5 @@ var (
 	OptimizeDBAt         = optimizeAt
 	OptimizeDBIfNeeded   = optimizeIfNeeded
 	RecordAnalyzeFailure = recordAnalyzeFailure
+	VerifyFTS            = verifyFTS
 )

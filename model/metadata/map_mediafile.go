@@ -6,14 +6,16 @@ import (
 	"encoding/json"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/utils/str"
 )
 
-func (md Metadata) ToMediaFile(lib model.Library, folderID string) model.MediaFile {
+func (md Metadata) ToMediaFile(ctx context.Context, lib model.Library, folderID string) model.MediaFile {
 	mf := model.MediaFile{
 		LibraryID: lib.ID,
 		FolderID:  folderID,
@@ -40,8 +42,9 @@ func (md Metadata) ToMediaFile(lib model.Library, folderID string) model.MediaFi
 			mf.BPM = new(int(r))
 		}
 	}
-	mf.Lyrics = md.mapLyrics()
+	mf.Lyrics = md.mapLyrics(ctx)
 	mf.ExplicitStatus = md.mapExplicitStatusTag()
+	md.mapMovementNumbers(mf.Tags)
 
 	// Dates
 	date, origDate, relDate := md.mapDates()
@@ -135,12 +138,33 @@ func (md Metadata) mapGain(rg, r128 model.TagName) *float64 {
 	return nil
 }
 
-func (md Metadata) mapLyrics() string {
+// mapMovementNumbers splits ID3 MVIN "n/N" values, like tuple() does for track and disc numbers.
+// Totals are only filled when every value has one, so the parallel movement tags stay aligned.
+func (md Metadata) mapMovementNumbers(tags model.Tags) {
+	values := md.Strings(model.TagMovementNumber)
+	if !slices.ContainsFunc(values, func(v string) bool { return strings.Contains(v, "/") }) {
+		return
+	}
+	numbers := make([]string, len(values))
+	totals := make([]string, len(values))
+	allHaveTotals := true
+	for i, v := range values {
+		var found bool
+		numbers[i], totals[i], found = strings.Cut(v, "/")
+		allHaveTotals = allHaveTotals && found
+	}
+	tags[model.TagMovementNumber] = numbers
+	if allHaveTotals && len(md.Strings(model.TagMovementTotal)) == 0 {
+		tags[model.TagMovementTotal] = totals
+	}
+}
+
+func (md Metadata) mapLyrics(ctx context.Context) string {
 	rawLyrics := md.Pairs(model.TagLyrics)
 
 	lyricList := make(model.LyricList, 0, len(rawLyrics))
 
-	ctx := log.NewContext(context.Background(), "file", md.filePath)
+	ctx = log.NewContext(ctx, "file", md.filePath)
 	for _, raw := range rawLyrics {
 		lang := raw.Key()
 		text := raw.Value()
@@ -159,7 +183,7 @@ func (md Metadata) mapLyrics() string {
 
 	res, err := json.Marshal(lyricList)
 	if err != nil {
-		log.Warn("Unexpected error occurred when serializing lyrics", "file", md.filePath, err)
+		log.Warn(ctx, "Unexpected error occurred when serializing lyrics", err)
 		return ""
 	}
 	return string(res)
